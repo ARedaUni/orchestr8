@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Cancel redundant runs on same branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+  TURBO_TEAM: ${{ vars.TURBO_TEAM }}
+
+jobs:
+  # =============================================================================
+  # Stage 1: Setup and Build (save artifacts for downstream jobs)
+  # =============================================================================
+  setup-and-build:
+    name: Setup & Build
+    runs-on: ubuntu-latest
+    outputs:
+      build-key: ${{ steps.cache-key.outputs.key }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+
+      - name: Generate cache key
+        id: cache-key
+        run: echo "key=build-${{ github.sha }}" >> $GITHUB_OUTPUT
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages
+        run: pnpm build
+
+      - name: Save build cache
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .turbo
+            node_modules
+            packages/*/dist
+            packages/*/node_modules
+            services/*/dist
+            services/*/node_modules
+            internal/*/node_modules
+          key: ${{ steps.cache-key.outputs.key }}
+
+  # =============================================================================
+  # Stage 2: Parallel Validation (all use cached build)
+  # =============================================================================
+  typecheck:
+    name: Typecheck
+    needs: setup-and-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore workspace
+        uses: ./.github/actions/restore-workspace
+        with:
+          build-key: ${{ needs.setup-and-build.outputs.build-key }}
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+  lint:
+    name: Lint
+    needs: setup-and-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore workspace
+        uses: ./.github/actions/restore-workspace
+        with:
+          build-key: ${{ needs.setup-and-build.outputs.build-key }}
+
+      - name: Lint
+        run: pnpm lint
+
+  format-check:
+    name: Format Check
+    needs: setup-and-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore workspace
+        uses: ./.github/actions/restore-workspace
+        with:
+          build-key: ${{ needs.setup-and-build.outputs.build-key }}
+
+      - name: Check formatting
+        run: pnpm format:check
+
+  test:
+    name: Test
+    needs: setup-and-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore workspace
+        uses: ./.github/actions/restore-workspace
+        with:
+          build-key: ${{ needs.setup-and-build.outputs.build-key }}
+
+      - name: Run tests with coverage
+        run: pnpm test:coverage
+
+      - name: Upload coverage reports
+        uses: codecov/codecov-action@v4
+        if: always()
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          flags: unittests
+          fail_ci_if_error: false
+
+  # =============================================================================
+  # Stage 3: Final gate (ensures all checks pass)
+  # =============================================================================
+  ci-success:
+    name: CI Success
+    needs: [typecheck, lint, format-check, test]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Check all jobs passed
+        run: |
+          if [[ "${{ needs.typecheck.result }}" != "success" ]] || \
+             [[ "${{ needs.lint.result }}" != "success" ]] || \
+             [[ "${{ needs.format-check.result }}" != "success" ]] || \
+             [[ "${{ needs.test.result }}" != "success" ]]; then
+            echo "One or more jobs failed"
+            exit 1
+          fi
+          echo "All checks passed!"

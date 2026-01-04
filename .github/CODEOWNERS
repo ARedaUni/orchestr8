@@ -1,0 +1,12 @@
+# Default owners for everything
+* @jimmy
+
+# Infrastructure requires additional review
+/infra/ @jimmy
+
+# Core packages are critical
+/packages/core/ @jimmy
+/packages/orchestrator/ @jimmy
+
+# CI/CD changes
+/.github/ @jimmy
